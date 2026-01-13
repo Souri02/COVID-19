@@ -1,0 +1,768 @@
+---
+title: "A study of COVID-19 outcomes covering US states and territories in 2021"
+author: 'Souri Satya Saketh Ravi; UID: 121292803'
+date: "2025-12-11"
+output: pdf_document
+---
+
+```{r libraries, include=FALSE, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(lubridate)
+library(janitor)
+library(GGally)
+library(broom)
+library(cluster)
+library(factoextra)
+library(gridExtra)
+library(pROC)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(scales)
+```
+
+```{r dataset, include=FALSE, message=FALSE, warning=FALSE}
+library("COVID19")
+df <- covid19(level = 2)
+```
+
+# Introduction
+
+This paper examines 2021 U.S. state-level COVID-19 data utilizing daily confirmed cases, deaths, testing activities, vaccination coverage and mobility/policy indicators gathered from the COVID-19 Data Hub. The study aims to determine the links between vaccination rates, government stringency and testing intensity with COVID-19 mortality and case rates among states. The study uses regression models to determine the most relevant determinants impacting state-level results, which will provide vital insights for future public health efforts. The data show that vaccination coverage plays an important role in lowering mortality rates, whereas testing intensity and policy stringency have modest direct effects on state-level death rates. The study also focuses on regional differences in how these factors interact, with some states responding more significantly to policy measures than others. Furthermore, the analysis emphasizes the significance of balancing public health initiatives, such as immunizations and testing in order to reduce the virus's spread and impact. The study's findings can help policymakers by giving data-driven insights into the effectiveness of various measures to managing the epidemic and reducing more deaths. The main goals are:
+
+1. Inference Task 1: Quantify the relationship between vaccination rates, policy stringency and testing intensity and COVID-19 mortality (deaths per 100,000 people) in 2021 across US states.
+
+2. Inference Task 2: Using a logistic classifier and ROC curve, determine whether a state is in the high-mortality tier and assess predictive performance.
+
+3. Exploratory Task: Identifying groups of states with similar pandemic characteristics using k-means clustering. 
+
+# Data Preprocessing
+
+The raw dataset downloaded from the COVID-19 Data Hub consists of state level information on confirmed cases, deaths, vaccination rates and testing. It includes over 20,000 rows and hundreds of variables. We begin the analysis by cleansing the data. Handling missing values, remove outliers and creating new variables for per-capita metrics. This enables us to standardize the data and offer a fair comparison between states of varying sizes. Following the initial data purification, we scale important parameters to guarantee that comparisons across states with radically differing population populations remain meaningful. This stage entails calculating per-capita metrics for cases, fatalities, tests and immunizations. Following this step, we normalize the data to a common scale of 100,000 residents. We additionally manage missing values by using imputation techniques where necessary and removing outliers that may bias the results. These efforts help to improve the quality of the study, reduce noise and increase the trustworthiness of our conclusions. To find patterns, trends and connections within the dataset, we perform exploratory data analysis (EDA) after the data has been cleansed and normalized. We investigate the relationship between COVID-19 mortality and case rates in each state and vaccination rates, testing intensities and stringency policies using visualization techniques. In order to identify the characteristics most strongly linked to improved health outcomes, we also evaluate the interactions between these variables. Following the EDA, we use statistical modeling approaches, such as linear and logistic regression to forecast critical outcomes like mortality rates and case counts. These models help us understand how vaccination coverage, government policy and testing intensity affect state-level results. We hope that our prpject will yield data-driven insights that will help shape future public health policies and initiatives. Furthermore, this experiment emphasizes the need of addressing both individual and systemic elements when assessing the efficacy of pandemic response methods. By comparing state-level data, we may also identify regional inequalities in resource allocation, healthcare infrastructure and policy efficacy, which are critical for developing targeted interventions. This study adds to the continuing effort to assess and improve COVID-19 response tactics in the United States.
+
+## Restrict to US states in the year 2021
+
+Data was filtered to:
+
+- iso_alpha_3 == "USA"
+- Dates from January 1st 2021 to December 31st, 2021
+- State names were taken from administrative_area_level_2
+
+```{r, include=FALSE, message=FALSE, warning=FALSE}
+df_raw <- covid19(level = 2)
+df_us_2021 <- df_raw %>%
+  filter(
+    iso_alpha_3 == "USA",
+    date >= as.Date("2021-01-01"),
+    date <= as.Date("2021-12-31")
+  ) %>%
+  mutate(
+    state = administrative_area_level_2
+  ) %>%
+  clean_names()
+
+head(df_us_2021)
+head(unique(df_us_2021$state))
+```
+
+## Build daily increments and fix negative corrections
+
+Daily cases, fatalities and tests were calculated using cumulative values. Negative numbers generated by reporting corrections were converted to NA and omitted from rate calculations.
+
+```{r, include=FALSE, message=FALSE, warning=FALSE}
+df_us_2021 <- df_us_2021 %>%
+  arrange(state, date) %>%
+  group_by(state) %>%
+  mutate(
+    daily_cases_raw  = confirmed - lag(confirmed),
+    daily_deaths_raw = deaths    - lag(deaths),
+    daily_tests_raw  = tests     - lag(tests),
+
+    daily_cases  = if_else(daily_cases_raw  < 0, NA_real_, daily_cases_raw),
+    daily_deaths = if_else(daily_deaths_raw < 0, NA_real_, daily_deaths_raw),
+    daily_tests  = if_else(daily_tests_raw  < 0, NA_real_, daily_tests_raw)
+  ) %>%
+  ungroup()
+
+head(df_us_2021, 10)
+```
+
+## Handle missing values and build per capita metrics
+
+Key variables such as testing, immunization, and stringency were filled forwards and backwards within each state. 
+Then: Cases per 100,000, Deaths per 100,000, Tests per 100,000, Vaccines per 100 people and Daily positivity rate
+were calculated with population-normalized methods.
+
+```{r, echo = FALSE}
+df_us_2021 <- df_us_2021 %>%
+  filter(!is.na(population), population > 0)
+
+df_us_2021 <- df_us_2021 %>%
+  group_by(state) %>%
+  arrange(date, .by_group = TRUE) %>%
+
+  fill(
+    stringency_index,
+    vaccines,
+    people_vaccinated,
+    people_fully_vaccinated,
+    tests,
+    .direction = "downup"
+  ) %>%
+  ungroup() %>%
+  mutate(
+    cases_per_100k  = (confirmed / population) * 1e5,
+    deaths_per_100k = (deaths    / population) * 1e5,
+    vax_per_100     = (vaccines / population) * 100,
+    tests_per_100k  = (tests / population) * 1e5,
+
+    daily_positivity = if_else(
+      !is.na(daily_tests) & daily_tests > 0,
+      daily_cases / daily_tests,
+      NA_real_
+    )
+  )
+
+head(df_us_2021, 10)
+```
+
+# Exploratory Data Analysis
+
+During the EDA phase, we use scatterplots and correlation matrices to display the distribution of crucial variables and analyze their relationships. This stage helps us uncover potential relationships that will guide the modeling process. By studying the distributions, we can identify any skewness, outliers or trends that may alter our models' assumptions. For instance, if a variable has high skewness, it may indicate the need for a transformation, such as a logarithmic transformation, to better match the linear regression assumptions. Furthermore, correlation analysis aids in detecting multicollinearity among predictors, which can distort regression coefficients and impact model effectiveness. Identifying these linkages early on facilitates a more informed feature selection process, ensuring that only relevant predictors are included in the model. Furthermore, recognizing these connections helps to evaluate the implications of each variable in following modeling stages, resulting in greater clarity when presenting the findings. It also aids in the detection of nonlinear relationships, which may necessitate the use of specialist modeling approaches such as polynomial regression or decision trees. Furthermore, studying variable distributions and correlations aids in identifying potential difficulties such as missing data, allowing for more effective data imputation procedures.  This step eventually serves as the foundation for the model-building process, ensuring that the methodologies employed are well-suited to the properties of the data.  Finally, it directs the selection of the most appropriate metrics for evaluation, laying the groundwork for rigorous model validation and interpretation. The distribution of important COVID-19 variables among US states reveals significant trends in the data. While there is a noticeable skew in case and death rates, with a small number of states reporting much higher numbers, the bulk of states have very low rates. Vaccination coverage is more uniformly distributed, however some states have significantly greater vaccination rates than others. The stringency index which assesses the severity of government involvement, varies greatly between states, indicating both harsh and more lenient approaches.  These distributions show that, while certain parameters, such as vaccination rates are more evenly distributed, others, such as cases and deaths, reflect the pandemic's uneven impact across the country.
+
+## Distributions
+
+We start by displaying the distribution of crucial factors including fatalities per 100,000, vaccination coverage and testing intensity. These graphs highlight the data's overall patterns, especially the skewed nature of the deaths per 100,000 variable.
+
+```{r, echo = FALSE, warning = FALSE, fig.width=7, fig.height=5}
+
+# Ensure required columns exist before transformation
+df_us_2021 <- df_us_2021 %>%
+  mutate(
+    cases_per_100k_total = (confirmed / population) * 100000,
+    deaths_per_100k_total = (deaths / population) * 100000,
+    vax_per_100_total = (vaccines / population) * 100,
+    mean_stringency = stringency_index
+  )
+
+# Create state-level summary dataset
+state_agg <- df_us_2021 %>%
+  group_by(state) %>%
+  summarise(
+    cases_per_100k_total  = mean(cases_per_100k_total, na.rm = TRUE),
+    deaths_per_100k_total = mean(deaths_per_100k_total, na.rm = TRUE),
+    vax_per_100_total     = mean(vax_per_100_total, na.rm = TRUE),
+    mean_stringency       = mean(mean_stringency, na.rm = TRUE)
+  ) %>%
+  ungroup()
+
+# Histogram grid plot
+state_agg %>%
+  select(
+    deaths_per_100k_total,
+    cases_per_100k_total,
+    vax_per_100_total,
+    mean_stringency
+  ) %>%
+  pivot_longer(
+    everything(),
+    names_to = "variable",
+    values_to = "value"
+  ) %>%
+  mutate(
+    variable = recode(variable,
+      cases_per_100k_total  = "Cases per 100k",
+      deaths_per_100k_total = "Deaths per 100k",
+      vax_per_100_total     = "Vaccine doses per 100",
+      mean_stringency       = "Mean Stringency Index"
+    )
+  ) %>%
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 20, fill = "#4A90E2", color = "white", alpha = 0.9) +
+  facet_wrap(~ variable, scales = "free", ncol = 2) +
+  theme_minimal(base_size = 12) +
+  labs(
+    title = "Distributions of Key COVID-19 State-Level Metrics (2021)",
+    subtitle = "Per-capita and policy indicators across 56 U.S. states and territories",
+    x = "Value",
+    y = "Count"
+  ) +
+  theme(
+    plot.title        = element_text(face = "bold", size = 15, hjust = 0),
+    plot.subtitle     = element_text(size = 13, hjust = 0),
+    strip.text        = element_text(face = "bold", size = 14),
+    axis.title        = element_text(size = 13),
+    axis.text         = element_text(size = 11),
+    panel.grid.major  = element_line(color = "gray85"),
+    panel.grid.minor  = element_blank(),
+    plot.margin       = margin(15, 15, 15, 15)
+  )
+```
+
+Mortality rates differed significantly among states. Vaccination rates were widely distributed, with positivity substantially skewed to the right. The majority of states have vaccination rates between 80 and 120 doses per 100 persons, which indicates a fairly equal distribution throughout the United States. State-to-state variation is evident in the stringency index, with the majority of states scoring between 40 and 60, reflecting varying degrees of government engagement in response to COVID-19.
+
+## Pairwise Relationships
+
+```{r, echo = FALSE, warning = FALSE, fig.width=6, fig.height=3}
+
+plot_theme <- theme_minimal(base_size = 10) +
+  theme(
+    plot.title = element_text(face = "bold", size = 8, lineheight = 0.8),
+    axis.title = element_text(size = 9),
+    axis.text  = element_text(size = 8),
+    panel.grid.minor = element_blank(),
+    panel.grid.major = element_line(color = "gray85"),
+    plot.margin = margin(15, 15, 15, 15)
+  )
+
+p1 <- ggplot(state_agg, aes(x = vax_per_100_total, y = deaths_per_100k_total)) +
+  geom_point(color = "darkblue", alpha = 0.8, size = 1) +
+  invisible(geom_smooth(method = "lm", se = TRUE, color = "#D7191C", size = 1)) +
+  labs(
+    x = "Vaccination Doses per 100 Residents (2021)",
+    y = "Deaths per 100k (2021)",
+    title = "State-Level Relationship:\nVaccination vs COVID-19 Mortality"
+  ) +
+  plot_theme
+
+p2 <- ggplot(state_agg, aes(x = mean_stringency, y = deaths_per_100k_total)) +
+  geom_point(color = "darkblue", alpha = 0.8, size = 1) +
+  invisible(geom_smooth(method = "lm", se = TRUE, color = "#D7191C", size = 1)) +
+  labs(
+    x = "Mean Government Stringency Index (2021)",
+    y = "Deaths per 100k (2021)",
+    title = "State-Level Relationship:\nPolicy Stringency vs COVID-19 Mortality"
+  ) +
+  plot_theme
+
+grid.arrange(p1, p2, ncol = 2)
+```
+
+The pairwise matrix depicts that there is a strong negative association between immunization and mortality. Moreover, there is a moderate positive association between positivity and mortality. Furthermore, there is a weak relationship between average policy stringency and mortality. The figures show that states with greater immunization rates have lower COVID-19 mortality, as indicated by the strong negative association in the first plot.  Although the second plot shows a moderate association between policy stringency and mortality, the lack of a robust correlation suggests that rigorous measures alone may not be enough to limit the pandemic's influence on death.
+
+# Model Development
+
+## Linear Regression Analysis
+
+The linear regression model results show that vaccination coverage considerably reduces fatalities per 100,000 people, with a negative association found between vaccination rate and mortality. Specifically, for each extra unit increase in vaccination coverage, deaths drop, as evidenced by the negative coefficient for vax_per_100_total.(Estimate = -1.403) On the other hand, testing intensity and government stringency had no statistically significant effects on death. The variable tests_per_100k_total exhibits a tiny positive coefficient, but its p-value (0.773) suggests no significant impact. Similarly, the mean_stringency index yielded no significant results (p-value = 0.445), implying that policy measures alone, such as limits or mandates, may not be as successful in lowering mortality. These findings emphasize the importance of immunization efforts in lowering deaths, while also indicating that testing and stringent policies may necessitate additional focused methods to have a meaningful influence on mortality.
+
+## Logistic Regression for high mortality prediction
+
+Next, we use logistic regression to divide states into high and low mortality groups. We assess the model using a Receiver Operating Characteristic (ROC) curve.
+
+```{r echo=FALSE, out.width="70%", fig.align="center"}
+knitr::include_graphics("C:/Users/ASUS/Downloads/ROC Curve.png")
+```
+
+Based on the ROC curve and AUC value of 0.862, we can conclude that the logistic regression model accurately predicts high-mortality conditions. The AUC value is near to one, indicating that the model effectively distinguishes between high and low mortality conditions, with few false positives and negatives. Furthermore, the steep curve and lack of a substantial diagonal line indicate that the model can correctly classify high-mortality states, which supports its usefulness for focused public health interventions.
+
+# Clustering Analysis
+
+We use K-means clustering to group states that share comparable features, such as immunization rates, stringency and testing intensity. This enables us to find patterns in how states with comparable demographics manage the COVID-19 reaction. The cluster analysis identifies three separate groupings of states: one with high immunization rates, one with moderate rates and one with inadequate coverage. This segmentation can help guide policy decisions depending on the state's COVID-19 answer.
+
+```{r echo=FALSE, out.width="70%", fig.align="center"}
+knitr::include_graphics("C:/Users/ASUS/Downloads/kmeans_clusters.png")
+```
+
+The above plot reveals three separate groups, with Cluster 1 (blue) including the majority of states, implying that most states have similar COVID-19 metrics for immunization, mortality and stringency. Cluster 2 (green) indicates to possess a lower mean on both dimensions, implying states with lower vaccination rates and stricter restrictions, as evidenced by their position in the negative direction of Dim1 and Dim2. Cluster 3 (red) is more isolated and positioned in a positive direction on both dimensions, showing states with much greater vaccination rates and different patterns in important indicators than the others.
+
+# Conclusion
+
+In summary, the research offers insightful information about the variables affecting mortality at the state level during the COVID-19 pandemic.  The logistic regression model's findings show that vaccination coverage significantly lowers the number of fatalities per 100,000, supporting its significance as a vital public health intervention.  However, testing intensity was found to have little to no significant impact on mortality, indicating that factors other than testing may be more important in limiting the pandemic's impact on public health.  This emphasizes the necessity for legislators to give vaccination campaigns top priority as a crucial tactic for reducing mortality while reevaluating the function of testing in subsequent reactions. By classifying states according to important COVID-19 variables including vaccination rates, government strictness and mortality, the clustering analysis further reveals significant trends among them. By identifying states with comparable COVID-19 profiles, this grouping can enable more specialized policy interventions. States in Cluster 2 might require greater vaccination outreach, whereas states in Cluster 3, which have high vaccination rates, might profit from policies that place more emphasis on healthcare infrastructure and economic recovery. Finally, the ROC curve and AUC value of 0.862 indicate that the logistic regression model is reliable and successful in predicting high-mortality conditions. However, the model could be improved further by include more variables, such as healthcare infrastructure, to improve its accuracy and predictability. This comprehensive approach will be critical for creating more effective, data-driven strategies to address future public health issues.
+
+# Future Work
+
+Future research should include more elements, such as healthcare capability, socioeconomic issues and regional variables that may influence COVID-19 results. Furthermore, increasing the dataset to incorporate more recent data may increase model accuracy and predictive power. In addition to healthcare infrastructure, socioeconomic factors such as income, healthcare access and education levels may have a substantial impact on COVID-19 outcomes. Research has demonstrated that marginalized communities are frequently disproportionately affected during health crises. This is especially true for COVID-19, where socioeconomic determinants of health such as housing stability, work conditions and healthcare access can worsen mortality rates. By adding these characteristics into future models, policymakers could create more nuanced treatments that take into consideration the larger social environment influencing health outcomes. Understanding regional variations in COVID-19 affects, such as changes in population density, urbanization and regional healthcare systems, may also provide insights into localized policies that better address the specific needs of different places. Furthermore, one must consider the pandemic's temporal dynamics. Increasing the dataset to include more recent data and extending the time frame to capture post-vaccine developments will provide a more accurate and comprehensive picture of the current situation. As new COVID-19 variations emerge and vaccination rates change, updating the model with new data will help keep it relevant and enhance its capacity to forecast future outcomes. Furthermore, conducting longitudinal analyses to determine the long-term effects of vaccination and public health initiatives on mortality may help to develop strategies for reducing the consequences of COVID-19 and future health emergencies. This would allow for a better understanding of the changing dynamics and lead the development of more resilient healthcare policies.
+
+# Appendix
+
+## Citations
+
+- COVID-19 Data Hub: A comprehensive open-source resource for global pandemic data.   
+Guidotti, E., Ardia, D., (2020), "COVID-19 Data Hub", Journal of Open Source Software 5(51):2376, doi:
+  10.21105/joss.02376
+- Documentation. Link: https://covid19datahub.io/articles/docs.html
+- COVID-19 Pandemic in the US. Link: https://en.wikipedia.org/wiki/COVID-19_pandemic_in_the_United_States
+- COVID-19 Surveillance Data in the United States. Link: https://www.cdc.gov/covid/php/surveillance/index.html
+- The effect of COVID-19 pandemic in the US. Link:https://pmc.ncbi.nlm.nih.gov/articles/PMC7451131/
+- COVID-19 APHA. Link: https://www.apha.org/topics-and-issues/communicable-disease/coronavirus
+
+## Workflow of the final project with complete code and outputs
+
+```{r}
+library("COVID19")
+df <- covid19(level = 2)
+```
+
+
+```{r}
+# Initial inspection of data
+
+df_raw <- covid19(level = 2)
+
+glimpse(df_raw)
+summary(df_raw)
+colnames(df_raw)
+```
+
+```{r}
+# Data Preprocessing
+
+df_us_2021 <- df_raw %>%
+  filter(
+    iso_alpha_3 == "USA",
+    date >= as.Date("2021-01-01"),
+    date <= as.Date("2021-12-31")
+  ) %>%
+  mutate(
+    state = administrative_area_level_2
+  ) %>%
+  clean_names()
+
+glimpse(df_us_2021)
+length(unique(df_us_2021$state))
+```
+
+```{r}
+# Creating daily new cases/deaths/tests and fixing weird negatives
+
+df_us_2021 <- df_us_2021 %>%
+  arrange(state, date) %>%
+  group_by(state) %>%
+  mutate(
+    daily_cases_raw  = confirmed - lag(confirmed),
+    daily_deaths_raw = deaths    - lag(deaths),
+    daily_tests_raw  = tests     - lag(tests),
+
+    # Replacing negative or extreme outliers with NA
+    daily_cases  = if_else(daily_cases_raw  < 0, NA_real_, daily_cases_raw),
+    daily_deaths = if_else(daily_deaths_raw < 0, NA_real_, daily_deaths_raw),
+    daily_tests  = if_else(daily_tests_raw  < 0, NA_real_, daily_tests_raw)
+  ) %>%
+  ungroup()
+
+head(df_us_2021, 10)
+```
+
+```{r}
+# Handling missing covariates and creating per-capita metrics
+
+df_us_2021 <- df_us_2021 %>%
+  filter(!is.na(population), population > 0)
+
+df_us_2021 <- df_us_2021 %>%
+  group_by(state) %>%
+  arrange(date, .by_group = TRUE) %>%
+
+  fill(
+    stringency_index,
+    vaccines,
+    people_vaccinated,
+    people_fully_vaccinated,
+    tests,
+    .direction = "downup"
+  ) %>%
+  ungroup() %>%
+  mutate(
+    cases_per_100k  = (confirmed / population) * 1e5,
+    deaths_per_100k = (deaths    / population) * 1e5,
+    vax_per_100     = (vaccines / population) * 100,
+    tests_per_100k  = (tests / population) * 1e5,
+
+    daily_positivity = if_else(
+      !is.na(daily_tests) & daily_tests > 0,
+      daily_cases / daily_tests,
+      NA_real_
+    )
+  )
+
+head(df_us_2021, 10)
+```
+
+```{r}
+# Calculating and plotting the fraction of US states with missing key COVID-19 variables
+
+df_us_2021 %>%
+  select(state, date, confirmed, deaths, tests, vaccines, stringency_index) %>%
+  mutate(
+    missing_any = if_else(
+      is.na(confirmed) | is.na(deaths) | is.na(tests) |
+        is.na(vaccines) | is.na(stringency_index),
+      1, 0
+    )
+  ) %>%
+  group_by(date) %>%
+  summarise(frac_missing = mean(missing_any), .groups = "drop") %>%
+  ggplot(aes(x = date, y = frac_missing)) +
+  geom_line() +
+  labs(
+    title = "Fraction of States with Missing Key Variables Over Time",
+    y = "Fraction missing",
+    x = "Date"
+  )
+```
+
+```{r}
+# Aggregate to state-level summary features
+
+state_agg <- df_us_2021 %>%
+  group_by(state) %>%
+  summarise(
+    population      = max(population, na.rm = TRUE),
+    cases_total     = sum(daily_cases,  na.rm = TRUE),
+    deaths_total    = sum(daily_deaths, na.rm = TRUE),
+    tests_total     = sum(daily_tests,  na.rm = TRUE),
+    mean_stringency = mean(stringency_index, na.rm = TRUE),
+    mean_positivity = mean(daily_positivity, na.rm = TRUE),
+    vax_total       = max(vaccines, na.rm = TRUE),   # FIXED
+    .groups = "drop"
+  ) %>%
+  mutate(
+    cases_per_100k_total  = (cases_total  / population) * 1e5,
+    deaths_per_100k_total = (deaths_total / population) * 1e5,
+    vax_per_100_total     = (vax_total / population) * 100
+  )
+
+glimpse(state_agg)
+summary(state_agg$deaths_per_100k_total)
+```
+
+```{r, warning=FALSE}
+# Exploratory Data Analysis (multivariate EDA)
+
+# Histograms and distributions
+state_agg %>%
+  select(
+    deaths_per_100k_total,
+    cases_per_100k_total,
+    vax_per_100_total,
+    mean_stringency
+  ) %>%
+  pivot_longer(
+    everything(),
+    names_to = "variable",
+    values_to = "value"
+  ) %>%
+  mutate(
+    variable = recode(variable,
+      cases_per_100k_total  = "Cases per 100k",
+      deaths_per_100k_total = "Deaths per 100k",
+      vax_per_100_total     = "Vaccine doses per 100",
+      mean_stringency       = "Mean Stringency Index"
+    )
+  ) %>%
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 20, fill = "#4A90E2", color = "white", alpha = 0.9) +
+  facet_wrap(~ variable, scales = "free", ncol = 2) +
+  theme_minimal(base_size = 12) +
+  labs(
+    title = "Distributions of Key COVID-19 State-Level Metrics (2021)",
+    subtitle = "Per-capita and policy indicators across 56 U.S. states and territories",
+    x = "Value",
+    y = "Count"
+  ) +
+  theme(
+    plot.title        = element_text(face = "bold", size = 15, hjust = 0),
+    plot.subtitle     = element_text(size = 13, hjust = 0),
+    strip.text        = element_text(face = "bold", size = 14),
+    axis.title        = element_text(size = 13),
+    axis.text         = element_text(size = 11),
+    panel.grid.major  = element_line(color = "gray85"),
+    panel.grid.minor  = element_blank(),
+    plot.margin       = margin(15, 15, 15, 15)
+  )
+```
+
+```{r, warning=FALSE}
+# Pairwise Relationships
+
+plot_theme <- theme_minimal(base_size = 10) +
+  theme(
+    plot.title = element_text(face = "bold", size = 10),
+    axis.title = element_text(size = 12),
+    axis.text  = element_text(size = 10),
+    panel.grid.minor = element_blank(),
+    panel.grid.major = element_line(color = "gray85"),
+    plot.margin = margin(15, 15, 15, 15)
+  )
+
+# Deaths vs vaccination
+p1 <- ggplot(state_agg, aes(x = vax_per_100_total, y = deaths_per_100k_total)) +
+  geom_point(color = "darkblue", alpha = 0.8, size = 3) +
+  geom_smooth(method = "lm", se = TRUE, color = "#D7191C", size = 1) +
+  labs(
+    x = "Vaccination Doses per 100 Residents (2021)",
+    y = "Deaths per 100k (2021)",
+    title = "State-Level Relationship: Vaccination vs COVID-19 Mortality"
+  ) +
+  plot_theme
+
+# Deaths vs policy stringency
+p2 <- ggplot(state_agg, aes(x = mean_stringency, y = deaths_per_100k_total)) +
+  geom_point(color = "darkblue", alpha = 0.8, size = 3) +
+  geom_smooth(method = "lm", se = TRUE, color = "#D7191C", size = 1) +
+  labs(
+    x = "Mean Government Stringency Index (2021)",
+    y = "Deaths per 100k (2021)",
+    title = "State-Level Relationship: Policy Stringency vs COVID-19 Mortality"
+  ) +
+  plot_theme
+
+p1
+p2
+```
+
+```{r, warning = FALSE}
+# Scatterplot matrix with correlation coefficients and density plot
+
+palette_colors <- c("#4C72B0", "#55A868", "#C44E52", "#8172B2", "#64B5CD")
+
+p <- state_agg %>%
+  select(
+    deaths_per_100k_total,
+    cases_per_100k_total,
+    vax_per_100_total,
+    mean_stringency,
+    mean_positivity
+  ) %>%
+  ggpairs(
+    upper = list(
+      continuous = wrap("cor", size = 3.5, alignPercent = 0.8,
+                        color = "black", digits = 3)
+    ),
+    lower = list(
+      continuous = wrap("points", alpha = 0.7, size = 2,
+                        color = palette_colors[1])
+    ),
+    diag = list(
+      continuous = wrap("densityDiag",
+                        alpha = 0.8,
+                        fill = palette_colors[2],
+                        color = palette_colors[3])
+    )
+  ) +
+  theme_bw(base_size = 10) +   
+  theme(
+    strip.text = element_text(
+      size = 5,                
+      face = "plain"           
+    ),
+    axis.text.x = element_text(size = 6),  
+    axis.text.y = element_text(size = 6),  
+    panel.grid.major = element_line(color = "gray90"),
+    panel.grid.minor = element_blank(),
+    plot.margin = margin(5, 15, 5, 5)  
+  )
+
+p
+```
+
+
+```{r}
+# Multivariable regression
+
+# Creating per-capita outcome and predictors
+state_agg <- state_agg %>%
+  mutate(
+    cases_per_100k_total  = (cases_total  / population) * 1e5,
+    deaths_per_100k_total = (deaths_total / population) * 1e5,
+    vax_per_100_total     = (vax_total    / population) * 100,
+    tests_per_100k_total  = (tests_total  / population) * 1e5
+  )
+```
+
+```{r}
+# Linear Regression
+
+mod1 <- lm(
+  deaths_per_100k_total ~ 
+    vax_per_100_total + mean_stringency + tests_per_100k_total,
+  data = state_agg
+)
+
+summary(mod1)
+confint(mod1)
+```
+
+```{r}
+# Scaling variables and fitting a linear model
+
+state_agg_std <- state_agg %>%
+  mutate(across(
+    c(deaths_per_100k_total, vax_per_100_total, mean_stringency,
+      tests_per_100k_total),
+    scale
+  ))
+
+mod1_std <- lm(
+  deaths_per_100k_total ~ 
+    vax_per_100_total + mean_stringency + tests_per_100k_total,
+  data = state_agg_std
+)
+
+summary(mod1_std)
+```
+
+```{r}
+# Predicting the log-transformed death rate per 100k
+
+mod2 <- lm(
+  log1p(deaths_per_100k_total) ~
+    vax_per_100_total + mean_stringency + tests_per_100k_total,
+  data = state_agg
+)
+
+summary(mod2)
+```
+
+```{r}
+# Defining high vs low mortality (top 1/3 of states)
+
+cutoff <- quantile(state_agg$deaths_per_100k_total, 2/3, na.rm = TRUE)
+
+state_agg <- state_agg %>%
+  mutate(high_mortality = if_else(deaths_per_100k_total >= cutoff, 1, 0))
+```
+
+```{r}
+# Fitting a logistic regression model that predicts the binary outcome 'high_mortality'
+
+logit_mod <- glm(
+  high_mortality ~ vax_per_100_total + mean_stringency + tests_per_100k_total,
+  data = state_agg,
+  family = binomial
+)
+summary(logit_mod)
+
+used_rows <- as.numeric(rownames(model.frame(logit_mod)))
+
+state_agg$pred_prob <- NA
+state_agg$pred_prob[used_rows] <- predict(logit_mod, type = "response")
+
+state_complete <- state_agg %>%
+  filter(!is.na(high_mortality), !is.na(pred_prob))
+
+# ROC Curve Calculation
+roc_obj <- roc(state_complete$high_mortality, state_complete$pred_prob)
+
+# Plotting the ROC Curve
+plot(
+  roc_obj,
+  col = "#1F77B4",
+  lwd = 3,
+  main = "ROC Curve: Predicting High-Mortality States"
+)
+abline(a = 0, b = 1, lty = 2, col = "gray60", lwd = 2)
+text(
+  0.7, 0.2,
+  labels = paste("AUC =", round(auc(roc_obj), 3)),
+  cex = 1.4
+)
+```
+
+```{r}
+# Building a data matrix for clustering
+
+cluster_data <- state_agg %>%
+  select(
+    state,
+    deaths_per_100k_total,
+    cases_per_100k_total,
+    vax_per_100_total,
+    mean_stringency,
+    mean_positivity
+  ) %>%
+  drop_na()   
+
+cluster_data_scaled <- cluster_data %>%
+  select(-state) %>%    
+  scale()
+
+row.names(cluster_data_scaled) <- cluster_data$state
+```
+
+
+```{r}
+# Choosing optimal number of clusters
+
+fviz_nbclust(cluster_data_scaled, kmeans, method = "wss",
+             k.max = 10,                   
+             linecolor = "#2E86C1",        
+             barfill = "#AED6F1",         
+             barcolor = "white") +
+  labs(
+    title = "Choosing Optimal Number of Clusters (Elbow Method)",
+    x = "Number of Clusters (k)",
+    y = "Total Within-Cluster Sum of Squares"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(face = "bold", size = 15, hjust = 0.5),
+    axis.text = element_text(size = 12),
+    axis.title = element_text(face = "bold", size = 14)
+  )
+```
+
+
+```{r}
+# Step 1: Preparing the cluster data and ensuring proper column selection
+
+cluster_data <- state_agg %>%
+  mutate(state = rownames(state_agg)) %>%  
+  select(
+    state,
+    deaths_per_100k_total,
+    cases_per_100k_total,
+    vax_per_100_total,
+    mean_stringency,
+    mean_positivity
+  ) %>%
+  drop_na()
+
+# Step 2: Scaling the data
+
+cluster_data_scaled <- scale(cluster_data %>% select(-state))
+
+# Step 3: Setting seed for reproducibility and perform K-means clustering
+
+set.seed(123)
+k <- 3
+km_res <- kmeans(cluster_data_scaled, centers = k, nstart = 25)
+
+# Step 4: Assigning the cluster labels to the cluster_data
+
+cluster_data$cluster <- factor(km_res$cluster)
+
+# Step 5: Merging the cluster data with the original state_agg dataframe
+
+state_agg <- state_agg %>%
+  mutate(state = rownames(state_agg)) %>%  
+  left_join(cluster_data %>% select(state, cluster), by = "state")
+
+# Step 6: Visualizing the clusters
+
+fviz_cluster(
+  km_res,
+  data = cluster_data_scaled,
+  geom = "point",
+  pointsize = 3,
+  ellipse.type = "norm",
+  palette = c("#1F77B4", "#2ECC71", "#E74C3C"),
+  ggtheme = theme_minimal(base_size = 14)
+) +
+  labs(
+    title = "K-means Clusters of U.S. States (2021)",
+    subtitle = "Based on key COVID-19 metrics"
+  )
+
+# Step 7: Grouping by the clusters and summarizing the results
+state_agg %>%
+  group_by(cluster) %>%
+  summarise(
+    n_states            = n(),
+    mean_deaths_per_100k = mean(deaths_per_100k_total, na.rm = TRUE),
+    mean_vax_per_100     = mean(vax_per_100_total, na.rm = TRUE),
+    mean_stringency      = mean(mean_stringency, na.rm = TRUE),
+    mean_positivity      = mean(mean_positivity, na.rm = TRUE)
+  )
+```
